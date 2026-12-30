@@ -363,6 +363,178 @@ def test_perform_login_tcode_precedence():
         m.SAPLauncher = original
 
 
+def test_open_connection_opens_only_once_when_session_delayed():
+    """会话迟迟不就绪，OpenConnection 也只能调一次。
+
+    每次轮询都调 OpenConnection 等于每 0.2~0.5 秒新开一个 SAP GUI 连接窗口，
+    测试系统响应慢时表现就是"一直循环打开 SAP GUI"。
+    """
+    on_login = FakeSession({m.ID_PASSWORD: Element(text="")})
+    opens = []
+
+    class SlowConnection:
+        def __init__(self):
+            self.reads = 0
+
+        @property
+        def Children(self):
+            self.reads += 1
+            return FakeChildren([on_login] if self.reads > 3 else [])
+
+    class Engine:
+        def OpenConnection(self, name, sync):
+            opens.append(name)
+            return SlowConnection()
+
+        def Children(self, index):
+            raise RuntimeError("还没有连接")
+
+    class Gui:
+        GetScriptingEngine = Engine()
+
+    original = m.SAPLauncher._get_sap_gui
+    m.SAPLauncher._get_sap_gui = staticmethod(lambda: Gui())
+    try:
+        launcher = m.SAPLauncher(saplogon_path=pathlib.Path("saplogon.exe"),
+                                 startup_timeout=1, connect_timeout=4)
+        session = launcher._open_connection("DEV-1", popup_timeout=1, verify=False)
+        assert session is not None
+    finally:
+        m.SAPLauncher._get_sap_gui = original
+    assert opens == ["DEV-1"], "OpenConnection 被调用了 %d 次" % len(opens)
+
+
+def test_open_connection_reports_error_without_retrying_open():
+    """OpenConnection 报错且没有可复用连接：只调一次，超时后的报错要带上原因。"""
+    opens = []
+
+    class Engine:
+        def OpenConnection(self, name, sync):
+            opens.append(name)
+            raise RuntimeError("connection not found")
+
+        def Children(self, index):
+            raise RuntimeError("没有任何连接")
+
+    class Gui:
+        GetScriptingEngine = Engine()
+
+    original = m.SAPLauncher._get_sap_gui
+    m.SAPLauncher._get_sap_gui = staticmethod(lambda: Gui())
+    message = ""
+    try:
+        launcher = m.SAPLauncher(saplogon_path=pathlib.Path("saplogon.exe"),
+                                 startup_timeout=1, connect_timeout=1)
+        try:
+            launcher._open_connection("QAS-1", popup_timeout=1, verify=False)
+        except m.SessionError as exc:
+            message = str(exc)
+        else:
+            raise AssertionError("拿不到会话时必须抛 SessionError")
+    finally:
+        m.SAPLauncher._get_sap_gui = original
+    assert opens == ["QAS-1"], "OpenConnection 被调用了 %d 次" % len(opens)
+    assert "QAS-1" in message and "not found" in message, message
+
+
+def test_open_connection_fails_fast_when_server_disables_scripting():
+    """服务端禁用脚本时：连接窗口照开但会话恒为 0，要快点报错并关掉空窗口。
+
+    真实案例：测试系统 sapgui/user_scripting = FALSE，SAP GUI 能弹出登录页，
+    但 connection.Children.Count 永远是 0、DisabledByServer 为 True ——
+    等满 30 秒也不会好，报错还得告诉用户真正的原因。
+    """
+    opens = []
+
+    class DisabledConnection:
+        DisabledByServer = True
+
+        def __init__(self):
+            self.closed = False
+            self.Children = FakeChildren([])
+
+        def CloseConnection(self):
+            self.closed = True
+
+    connection = DisabledConnection()
+
+    class Engine:
+        def OpenConnection(self, name, sync):
+            opens.append(name)
+            return connection
+
+        def Children(self, index):
+            raise RuntimeError("没有可复用连接")
+
+    class Gui:
+        GetScriptingEngine = Engine()
+
+    original_gui = m.SAPLauncher._get_sap_gui
+    original_grace = m.SAPLauncher._DISABLED_GRACE
+    m.SAPLauncher._get_sap_gui = staticmethod(lambda: Gui())
+    m.SAPLauncher._DISABLED_GRACE = 0.3
+    message = ""
+    started = time.time()
+    try:
+        launcher = m.SAPLauncher(saplogon_path=pathlib.Path("saplogon.exe"),
+                                 startup_timeout=1, connect_timeout=10)
+        try:
+            launcher._open_connection("BH-2Q", popup_timeout=1, verify=False)
+        except m.SessionError as exc:
+            message = str(exc)
+        else:
+            raise AssertionError("服务端禁用脚本时必须抛 SessionError")
+    finally:
+        m.SAPLauncher._get_sap_gui = original_gui
+        m.SAPLauncher._DISABLED_GRACE = original_grace
+    elapsed = time.time() - started
+    assert opens == ["BH-2Q"], "OpenConnection 被调用了 %d 次" % len(opens)
+    assert "sapgui/user_scripting" in message and "BH-2Q" in message, message
+    assert connection.closed is True, "空连接窗口必须关掉，不然会越积越多"
+    assert elapsed < 5, "禁用脚本的报错太慢了：%.1f 秒" % elapsed
+
+
+def test_orphan_connection_not_closed_when_not_opened_by_us():
+    """复用的已有连接（不是本次 OpenConnection 开的）绝不能关。"""
+
+    class ExistingConnection:
+        DisabledByServer = False
+
+        def __init__(self):
+            self.closed = False
+            self.Children = FakeChildren([])
+
+        def CloseConnection(self):
+            self.closed = True
+
+    connection = ExistingConnection()
+
+    class Engine:
+        def OpenConnection(self, name, sync):
+            raise RuntimeError("连接已存在")
+
+        def Children(self, index):
+            return connection
+
+    class Gui:
+        GetScriptingEngine = Engine()
+
+    original = m.SAPLauncher._get_sap_gui
+    m.SAPLauncher._get_sap_gui = staticmethod(lambda: Gui())
+    try:
+        launcher = m.SAPLauncher(saplogon_path=pathlib.Path("saplogon.exe"),
+                                 startup_timeout=1, connect_timeout=1)
+        try:
+            launcher._open_connection("DEV-1", popup_timeout=1, verify=False)
+        except m.SessionError:
+            pass
+        else:
+            raise AssertionError("拿不到会话时必须抛 SessionError")
+    finally:
+        m.SAPLauncher._get_sap_gui = original
+    assert connection.closed is False, "不是自己开的连接不能关"
+
+
 def main() -> int:
     tests = [(name, obj) for name, obj in sorted(globals().items())
              if name.startswith("test_") and callable(obj)]

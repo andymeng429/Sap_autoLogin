@@ -761,6 +761,12 @@ class SAPLauncher:
         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     )
 
+    # 连接被服务端禁用脚本时，SAP GUI 照样会弹连接窗口，但脚本侧永远拿不到会话
+    # （Children.Count 恒为 0、DisabledByServer 为 True）。刚连上那一两秒也可能
+    # 处于这种状态，给个宽限期防止误判；过了宽限期还这样就直接报错，别让用户
+    # 干等满 connect_timeout 还以为是网络问题。
+    _DISABLED_GRACE = 6.0
+
     def __init__(self, saplogon_path: Path, startup_timeout: int, connect_timeout: int) -> None:
         self._saplogon_path = saplogon_path
         self._startup_timeout = startup_timeout
@@ -818,6 +824,10 @@ class SAPLauncher:
     ) -> SAPSession:
         LOGGER.info("连接 SAP 系统: %s", connection_name)
         holder: dict[str, object] = {}
+        state: dict[str, object] = {
+            "opened": False, "we_opened": False, "open_error": None,
+            "disabled_since": None,
+        }
 
         def _connect() -> bool:
             sap_gui = self._get_sap_gui()
@@ -826,33 +836,103 @@ class SAPLauncher:
 
             try:
                 engine = sap_gui.GetScriptingEngine
-            except Exception as exc:  # noqa: BLE001 - COM 异常类型不可预期
+            except Exception as exc:  # noqa: BLE001 - COM 类型不可预期
                 # 脚本被禁用属于配置问题，重试没有意义，立即失败而不是干等满超时。
                 raise SessionError(
                     "SAP GUI 脚本接口不可用。请在 SAP Logon 中打开"
                     "「选项 → 脚本」，勾选“启用脚本”，并取消相关提示确认。"
                 ) from exc
 
-            try:
-                connection = engine.OpenConnection(connection_name, True)
-            except Exception:  # noqa: BLE001 - 已存在连接时回退到第一个
+            # OpenConnection 在 SAP GUI 里就是"新开一个连接窗口"，只能调一次。
+            # 放进轮询里会在会话还没就绪时反复弹窗 —— 测试系统响应慢的时候，
+            # 现象就是"一直循环打开 SAP GUI"。
+            if not state["opened"]:
+                state["opened"] = True
+                try:
+                    connection = engine.OpenConnection(connection_name, True)
+                    if connection is not None:
+                        holder["connection"] = connection
+                        state["we_opened"] = True
+                except Exception as exc:  # noqa: BLE001
+                    state["open_error"] = exc
+
+            connection = holder.get("connection")
+            if connection is None:
+                # 连接可能已经开着（OpenConnection 在已存在时会报错），
+                # 或者 SAP GUI 还在建连接：只复用、等待，不再新开窗口。
                 try:
                     connection = engine.Children(0)
+                    holder["connection"] = connection
                 except Exception:  # noqa: BLE001
-                    return False  # 连接尚未建立，继续等待
+                    return False
 
             session = self._pick_session(connection)
-            if session is None:
-                return False  # 连接已有但会话未就绪，继续等待
-            holder["session"] = session
-            return True
+            if session is not None:
+                holder["session"] = session
+                return True
 
-        if self._wait(_connect, self._connect_timeout):
+            # 连接在、但会话数一直是 0：若服务端禁用了 SAP GUI 脚本，等多久都不会
+            # 有会话，宽限期一过立刻报错，并且把这次自己开的空连接窗口关掉。
+            if self._is_disabled_by_server(connection):
+                now = time.time()
+                if state["disabled_since"] is None:
+                    state["disabled_since"] = now
+                elif now - state["disabled_since"] >= self._DISABLED_GRACE:
+                    raise SessionError(
+                        f"{connection_name} 禁用了 SAP GUI 脚本"
+                        "（服务端参数 sapgui/user_scripting = FALSE）："
+                        "SAP GUI 窗口能打开，但脚本拿不到会话。\n"
+                        "请让 Basis 在该系统执行事务 RZ11，把 sapgui/user_scripting "
+                        "改成 TRUE（并用 RZ10 持久化），或者直接在 SAP GUI 里手动登录。"
+                    )
+            else:
+                state["disabled_since"] = None
+            return False  # 连接已有但会话未就绪，继续等待
+
+        try:
+            ready = self._wait(_connect, self._connect_timeout)
+        except SessionError:
+            self._close_orphan_connection(holder.get("connection"), bool(state["we_opened"]))
+            raise
+        if ready:
             return SAPSession(holder["session"], popup_timeout=popup_timeout, verify=verify)
+
+        self._close_orphan_connection(holder.get("connection"), bool(state["we_opened"]))
+        detail = f"（打开连接时报错：{state['open_error']}）" if state["open_error"] else ""
         raise SessionError(
-            f"{self._connect_timeout} 秒内无法获取 {connection_name} 的会话，"
+            f"{self._connect_timeout} 秒内无法获取 {connection_name} 的会话{detail}，"
             "请检查网络连接、连接名以及 SAP GUI 脚本权限。"
         )
+
+    @staticmethod
+    def _is_disabled_by_server(connection: object) -> bool:
+        """连接是否被服务端禁用了脚本（sapgui/user_scripting 为 FALSE）。"""
+        try:
+            return bool(connection.DisabledByServer)
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _close_orphan_connection(connection: object, we_opened: bool) -> None:
+        """关掉本次自己打开的连接窗口 —— 仅当里面还没有任何会话时。
+
+        脚本被服务端禁用时，窗口会停在登录页、脚本侧会话数为 0，不关就会越积
+        越多（旧版本循环弹窗就是这个原因）。但连接不是本次开的、或里面已经
+        有会话（可能有人在用），坚决不动。
+        """
+        if connection is None or not we_opened:
+            return
+        try:
+            if int(connection.Children.Count) > 0:
+                return
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            connection.CloseConnection()
+            LOGGER.info("登录失败，已关闭本次打开的连接窗口")
+        except Exception:  # noqa: BLE001
+            LOGGER.info("关闭本次打开的连接窗口失败", exc_info=True)
+
 
     @classmethod
     def _pick_session(cls, connection: object) -> Optional[object]:

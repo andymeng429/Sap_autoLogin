@@ -255,14 +255,14 @@ OpenSAPGUI.exe --list               :: 列出已配置的连接后退出
 run_tests.bat
 ```
 
-9 个测试文件、共 **153 项**，**全部是 mock**：不连真实 SAP、不动真实窗口、不需要 `config.json`。
+9 个测试文件、共 **157 项**，**全部是 mock**：不连真实 SAP、不动真实窗口、不需要 `config.json`。
 
 | 测试 | 覆盖 |
 |---|---|
 | `test_config_store.py` | 配置读写、DPAPI 往返、client 列表解析、环境规则匹配、排序 |
 | `test_sap_landscape.py` | 景观文件解析（XML / INI）、连接名与 client / tcode 候选 |
 | `test_entry_dialog.py` | 编辑对话框：字段校验、下拉联动、往返 |
-| `test_login_verify.py` | 登录结果校验的三种分支（成功 / 报错弹窗 / 控件缺失）|
+| `test_login_verify.py` | 登录结果校验（成功 / 报错弹窗 / 控件缺失）、OpenConnection 只调一次、服务端禁用脚本快速报错 |
 | `test_login_conflict.py` | 重复登录冲突弹窗处理 |
 | `test_win_focus.py` | 窗口层级（假 win32 模块注入）、拉回前台 |
 | `test_card_state.py` | 卡片高度在登录全程不变、登录后行为分支、设置对话框 |

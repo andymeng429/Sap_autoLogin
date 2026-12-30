@@ -1057,6 +1057,10 @@ class MainWindow(QWidget):
         box.setTextInteractionFlags(Qt.TextSelectableByMouse)
         box.exec()
 
+        # 报错看完也照样让位：失败时 SAP GUI 窗口可能还开在登录页，
+        # 主窗口一直杵在最前面既挡视线又像是卡住了。任务栏里点一下就能回来。
+        self._after_login_action()
+
     def _after_login_action(self) -> None:
         """登录成功后按设置给主窗口让位，别挡住刚起来的 SAP GUI。"""
         mode = normalize_after_login(self.config.options.after_login)
